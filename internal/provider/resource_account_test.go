@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -349,6 +350,191 @@ resource "nsc_account" "test" {
   }
 }
 `
+}
+
+func TestAccAccountResource_withRevocations(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccAccountResourceConfigWithRevocations(true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("nsc_account.test", "revocations.%", "2"),
+					resource.TestCheckResourceAttr("nsc_account.test", "revocations.*", "2026-06-01T00:00:00Z"),
+					resource.TestCheckResourceAttr("nsc_account.test", "export.0.revocations.%", "1"),
+					testAccCheckAccountJWTRevocations("nsc_account.test", map[string]string{
+						"nsc_nkey.user": "2026-07-01T12:00:00Z",
+						"*":             "2026-06-01T00:00:00Z",
+					}, map[string]string{
+						"nsc_nkey.importer": "2026-05-01T00:00:00Z",
+					}),
+				),
+			},
+			// Dropping the entries clears them from the re-signed JWT
+			{
+				Config: testAccAccountResourceConfigWithRevocations(false),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("nsc_account.test", "revocations.%"),
+					testAccCheckAccountJWTRevocations("nsc_account.test", map[string]string{}, map[string]string{}),
+				),
+			},
+		},
+	})
+}
+
+func TestAccAccountResource_rejectsAccountKeyInUserRevocations(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccAccountResourceConfig("RevokingAccount") + `
+resource "nsc_nkey" "other" {
+  type = "account"
+}
+
+resource "nsc_account" "revoking" {
+  name        = "RevokingAccount"
+  subject     = nsc_nkey.account.public_key
+  issuer_seed = nsc_nkey.operator.seed
+
+  revocations = {
+    (nsc_nkey.other.public_key) = "2026-06-01T00:00:00Z"
+  }
+}
+`,
+				ExpectError: regexp.MustCompile(`not a user public key`),
+			},
+		},
+	})
+}
+
+func TestAccAccountResource_rejectsUserKeyInExportRevocations(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccAccountResourceConfig("RevokingAccount") + `
+resource "nsc_nkey" "user" {
+  type = "user"
+}
+
+resource "nsc_account" "revoking" {
+  name        = "RevokingAccount"
+  subject     = nsc_nkey.account.public_key
+  issuer_seed = nsc_nkey.operator.seed
+
+  export {
+    subject        = "api.private"
+    type           = "service"
+    token_required = true
+    revocations = {
+      (nsc_nkey.user.public_key) = "2026-06-01T00:00:00Z"
+    }
+  }
+}
+`,
+				ExpectError: regexp.MustCompile(`not an account public key`),
+			},
+		},
+	})
+}
+
+func testAccAccountResourceConfigWithRevocations(revoke bool) string {
+	userRevocations, exportRevocations := "", ""
+	if revoke {
+		userRevocations = `
+  revocations = {
+    (nsc_nkey.user.public_key) = "2026-07-01T12:00:00Z"
+    "*"                        = "2026-06-01T00:00:00Z"
+  }`
+		exportRevocations = `
+    revocations = {
+      (nsc_nkey.importer.public_key) = "2026-05-01T00:00:00Z"
+    }`
+	}
+	return fmt.Sprintf(`
+resource "nsc_nkey" "operator" {
+  type = "operator"
+}
+
+resource "nsc_nkey" "account" {
+  type = "account"
+}
+
+resource "nsc_nkey" "user" {
+  type = "user"
+}
+
+resource "nsc_nkey" "importer" {
+  type = "account"
+}
+
+resource "nsc_account" "test" {
+  name        = "RevokingAccount"
+  subject     = nsc_nkey.account.public_key
+  issuer_seed = nsc_nkey.operator.seed
+%[1]s
+
+  export {
+    subject        = "api.private"
+    type           = "service"
+    token_required = true
+%[2]s
+  }
+}
+`, userRevocations, exportRevocations)
+}
+
+// testAccCheckAccountJWTRevocations decodes the account JWT in state and checks
+// its user revocations and the first export's activation revocations against
+// the wanted RFC3339 times. A key naming an nsc_nkey resource stands for that
+// resource's public key.
+func testAccCheckAccountJWTRevocations(resourceName string, users, activations map[string]string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[resourceName]
+		if !ok {
+			return fmt.Errorf("Resource not found: %s", resourceName)
+		}
+
+		claims, err := jwt.DecodeAccountClaims(rs.Primary.Attributes["jwt"])
+		if err != nil {
+			return fmt.Errorf("decode account JWT: %w", err)
+		}
+		if len(claims.Exports) == 0 {
+			return fmt.Errorf("JWT carries no exports")
+		}
+
+		if err := checkRevocations(s, "user", claims.Revocations, users); err != nil {
+			return err
+		}
+		return checkRevocations(s, "activation", claims.Exports[0].Revocations, activations)
+	}
+}
+
+func checkRevocations(s *terraform.State, what string, got jwt.RevocationList, want map[string]string) error {
+	if len(got) != len(want) {
+		return fmt.Errorf("JWT carries %d %s revocations, want %d", len(got), what, len(want))
+	}
+	for key, at := range want {
+		if key != jwt.All {
+			nkey, ok := s.RootModule().Resources[key]
+			if !ok {
+				return fmt.Errorf("Resource not found: %s", key)
+			}
+			key = nkey.Primary.Attributes["public_key"]
+		}
+		wantAt, err := time.Parse(time.RFC3339, at)
+		if err != nil {
+			return err
+		}
+		if got[key] != wantAt.Unix() {
+			return fmt.Errorf("%s revocation for %s is %d, want %d", what, key, got[key], wantAt.Unix())
+		}
+	}
+	return nil
 }
 
 // testAccCheckAccountJWTMappings decodes the account JWT in state and checks the
