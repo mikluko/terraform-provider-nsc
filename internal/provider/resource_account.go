@@ -42,6 +42,7 @@ type ExportModel struct {
 	AllowTrace           types.Bool           `tfsdk:"allow_trace"`
 	Description          types.String         `tfsdk:"description"`
 	InfoURL              types.String         `tfsdk:"info_url"`
+	Revocations          types.Map            `tfsdk:"revocations"`
 }
 
 type ImportModel struct {
@@ -108,6 +109,8 @@ type AccountResourceModel struct {
 	Exports  types.List `tfsdk:"export"`
 	Imports  types.List `tfsdk:"import"`
 	Mappings types.List `tfsdk:"mapping"`
+
+	Revocations types.Map `tfsdk:"revocations"`
 
 	JWT       types.String `tfsdk:"jwt"`
 	PublicKey types.String `tfsdk:"public_key"`
@@ -287,6 +290,12 @@ func (r *AccountResource) Schema(ctx context.Context, req resource.SchemaRequest
 				Optional:            true,
 				MarkdownDescription: "Require max bytes to be set for all streams",
 			},
+
+			"revocations": schema.MapAttribute{
+				ElementType:         timetypes.RFC3339Type{},
+				Optional:            true,
+				MarkdownDescription: "User JWTs this account rejects, keyed by user public key, or `*` for every user, to an RFC3339 time. A user JWT issued at or before that time is rejected; one issued after it, such as the JWT an `nsc_user` update re-signs, is accepted.",
+			},
 		},
 		Blocks: map[string]schema.Block{
 			"export": schema.ListNestedBlock{
@@ -337,6 +346,11 @@ func (r *AccountResource) Schema(ctx context.Context, req resource.SchemaRequest
 						"info_url": schema.StringAttribute{
 							Optional:            true,
 							MarkdownDescription: "URL with more information about this export",
+						},
+						"revocations": schema.MapAttribute{
+							ElementType:         timetypes.RFC3339Type{},
+							Optional:            true,
+							MarkdownDescription: "Activation tokens this export rejects, keyed by importing account public key, or `*` for every account, to an RFC3339 time. An activation issued at or before that time is rejected; one issued after it is accepted.",
 						},
 					},
 				},
@@ -751,6 +765,13 @@ func (r *AccountResource) Create(ctx context.Context, req resource.CreateRequest
 				jwtExport.InfoURL = export.InfoURL.ValueString()
 			}
 
+			revocations, diags := revocationList(ctx, export.Revocations, nkeys.IsValidPublicAccountKey, "an account")
+			resp.Diagnostics.Append(diags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			jwtExport.Revocations = revocations
+
 			accountClaims.Exports.Add(jwtExport)
 		}
 	}
@@ -808,6 +829,13 @@ func (r *AccountResource) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	revocations, diags := revocationList(ctx, data.Revocations, nkeys.IsValidPublicUserKey, "a user")
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	accountClaims.Revocations = revocations
 
 	// Add signing keys if provided
 	if !data.SigningKeys.IsNull() && !data.SigningKeys.IsUnknown() {
@@ -1130,6 +1158,13 @@ func (r *AccountResource) Update(ctx context.Context, req resource.UpdateRequest
 				jwtExport.InfoURL = export.InfoURL.ValueString()
 			}
 
+			revocations, diags := revocationList(ctx, export.Revocations, nkeys.IsValidPublicAccountKey, "an account")
+			resp.Diagnostics.Append(diags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			jwtExport.Revocations = revocations
+
 			accountClaims.Exports.Add(jwtExport)
 		}
 	}
@@ -1187,6 +1222,13 @@ func (r *AccountResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	revocations, diags := revocationList(ctx, data.Revocations, nkeys.IsValidPublicUserKey, "a user")
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	accountClaims.Revocations = revocations
 
 	// Add signing keys if provided
 	if !data.SigningKeys.IsNull() && !data.SigningKeys.IsUnknown() {
@@ -1298,4 +1340,40 @@ func applyMappings(ctx context.Context, list types.List, claims *jwt.AccountClai
 	}
 
 	return diags
+}
+
+// revocationList converts a revocations map into the list nats-jwt encodes,
+// or nil for an empty map.
+//
+// Every key must be jwt.All or a public key validKey accepts. nats-jwt encodes
+// any key unchecked, and a key of the wrong kind would revoke nothing.
+func revocationList(ctx context.Context, m types.Map, validKey func(string) bool, keyKind string) (jwt.RevocationList, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if m.IsNull() || m.IsUnknown() || len(m.Elements()) == 0 {
+		return nil, diags
+	}
+
+	var entries map[string]timetypes.RFC3339
+	diags.Append(m.ElementsAs(ctx, &entries, false)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+
+	list := jwt.RevocationList{}
+	for key, at := range entries {
+		if key != jwt.All && !validKey(key) {
+			diags.AddError(
+				"Invalid revocation key",
+				fmt.Sprintf("Revocation key %q is not %s public key or %q.", key, keyKind, jwt.All),
+			)
+			continue
+		}
+		t, d := at.ValueRFC3339Time()
+		diags.Append(d...)
+		if d.HasError() {
+			continue
+		}
+		list.Revoke(key, t)
+	}
+	return list, diags
 }
