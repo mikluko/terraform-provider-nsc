@@ -70,7 +70,7 @@ Please review these documents to understand the design philosophy and decision r
 
 ### Requirements
 
-- Go 1.25+
+- Go 1.27.5+
 - Terraform 1.0+
 - nsc (optional, for generating test keys)
 
